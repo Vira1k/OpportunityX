@@ -347,6 +347,9 @@ function App() {
 
     if (running) return;
 
+    const accessCode = window.prompt('Enter your OpportunityX access code:');
+    if (!accessCode) return;
+
     const ac = new AbortController();
 
     controller.current = ac;
@@ -473,7 +476,8 @@ function App() {
           method: 'POST',
 
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'X-Access-Code': accessCode
           },
 
           body: JSON.stringify(payload),
