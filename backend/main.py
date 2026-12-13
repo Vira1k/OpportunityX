@@ -4,6 +4,9 @@ import json
 import os
 import re
 import secrets
+import hashlib
+import time
+from collections import OrderedDict
 
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -66,6 +69,41 @@ agent_slots = asyncio.Semaphore(3)
 
 quota_day = None
 reserved_agents = 0
+
+# Bounded per-source cache. Do not retain browser URLs, logs or raw profile text.
+CACHE_TTL_SECONDS = 600
+EMPTY_CACHE_TTL_SECONDS = 60
+CACHE_MAX_ENTRIES = 128
+source_cache = OrderedDict()
+
+
+def source_cache_key(p, job):
+    profile = p.model_dump(exclude={'depth', 'refresh'})
+    raw = json.dumps([date.today().isoformat(), profile, job],
+                     sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def get_cached_source(cache_key):
+    entry = source_cache.get(cache_key)
+    if entry is None:
+        return None
+    expires, data = entry
+    if time.monotonic() >= expires:
+        source_cache.pop(cache_key, None)
+        return None
+    source_cache.move_to_end(cache_key)
+    return data
+
+
+def cache_source(cache_key, data):
+    if not data['items'] and data['stats']['invalid']:
+        return
+    ttl = CACHE_TTL_SECONDS if data['items'] else EMPTY_CACHE_TTL_SECONDS
+    source_cache[cache_key] = (time.monotonic() + ttl, data)
+    source_cache.move_to_end(cache_key)
+    while len(source_cache) > CACHE_MAX_ENTRIES:
+        source_cache.popitem(last=False)
 
 
 async def reserve_agents(count):
@@ -200,6 +238,8 @@ class Profile(BaseModel):
         'Quick',
         'Deep'
     ] = 'Quick'
+
+    refresh: bool = False
 
 
 # ==========================================
@@ -769,7 +809,7 @@ Today's date is {date.today().isoformat()}.
 Find up to 5 currently open or plausibly current
 {category} opportunities relevant to this profile:
 
-{json.dumps(p.model_dump(exclude={'depth'}), ensure_ascii=False)}
+{json.dumps(p.model_dump(exclude={'depth', 'refresh'}), ensure_ascii=False)}
 
 Use the starting website's search/filter/navigation
 and open individual listing details.
@@ -1016,9 +1056,18 @@ async def discover(
 
     ]
 
-    # Reserve daily agent quota before research
+    # Cached jobs use no provider calls or agent quota.
+    cache_keys = {job: source_cache_key(p, job) for job in jobs}
+    cached_jobs = {}
+    if not p.refresh:
+        for job, cache_key in cache_keys.items():
+            data = get_cached_source(cache_key)
+            if data is not None:
+                cached_jobs[job] = data
 
-    await reserve_agents(len(jobs))
+    live_count = len(jobs) - len(cached_jobs)
+    if live_count:
+        await reserve_agents(live_count)
 
     async def stream():
 
@@ -1031,10 +1080,23 @@ async def discover(
         expired = 0
 
         invalid = 0
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(90, connect=15),
+            limits=httpx.Limits(max_connections=3, max_keepalive_connections=3)
+        ) if live_count else None
 
         async def worker(cat, name, url):
 
             source = f'{name} · {cat}'
+            job = (cat, name, url)
+            if job in cached_jobs:
+                await queue.put(('progress', dict(
+                    source=source,
+                    message='Using recent cached source results (up to 10 minutes old)'
+                )))
+                await queue.put(('result', cached_jobs[job]))
+                await queue.put(('done', {}))
+                return
 
             async with agent_slots:
 
@@ -1056,215 +1118,191 @@ async def discover(
 
                     async with asyncio.timeout(300):
 
-                        async with httpx.AsyncClient(
+                        async with client.stream(
 
-                            timeout=httpx.Timeout(
+                            'POST',
 
-                                90,
+                            API,
 
-                                connect=15
+                            headers={
 
-                            )
+                                'X-API-Key': key,
 
-                        ) as client:
+                                'Accept': 'text/event-stream',
 
-                            async with client.stream(
+                                'Content-Type': 'application/json'
 
-                                'POST',
+                            },
 
-                                API,
+                            json={
 
-                                headers={
+                                'url': url,
 
-                                    'X-API-Key': key,
+                                'goal': goal(p, cat)
 
-                                    'Accept': 'text/event-stream',
+                            }
 
-                                    'Content-Type': 'application/json'
+                        ) as response:
 
-                                },
+                            response.raise_for_status()
 
-                                json={
+                            async for event in provider_events(response):
 
-                                    'url': url,
+                                typ = event.get(
 
-                                    'goal': goal(p, cat)
+                                    'type',
 
-                                }
+                                    ''
 
-                            ) as response:
+                                ).upper()
 
-                                response.raise_for_status()
+                                if typ == 'STARTED':
 
-                                async for event in provider_events(response):
+                                    await queue.put((
 
-                                    typ = event.get(
+                                        'progress',
 
-                                        'type',
+                                        dict(
 
-                                        ''
+                                            source=source,
 
-                                    ).upper()
+                                            message='Browser session started',
 
-                                    if typ == 'STARTED':
+                                            run_id=event.get('runId')
+
+                                            or event.get('run_id')
+
+                                        )
+
+                                    ))
+
+                                elif typ == 'PROGRESS':
+
+                                    await queue.put((
+
+                                        'progress',
+
+                                        dict(
+
+                                            source=source,
+
+                                            message=clean(
+
+                                                event.get('purpose')
+
+                                                or event.get('message'),
+
+                                                400
+
+                                            )
+
+                                        )
+
+                                    ))
+
+                                elif typ == 'STREAMING_URL':
+
+                                    view = safe_url(
+
+                                        event.get('streamingUrl')
+
+                                        or event.get('streaming_url')
+
+                                    )
+
+                                    if view:
 
                                         await queue.put((
 
-                                            'progress',
+                                            'browser',
 
                                             dict(
 
                                                 source=source,
 
-                                                message='Browser session started',
-
-                                                run_id=event.get('runId')
-
-                                                or event.get('run_id')
+                                                url=view
 
                                             )
 
                                         ))
 
-                                    elif typ == 'PROGRESS':
+                                elif typ == 'COMPLETE':
 
-                                        await queue.put((
+                                    if str(
 
-                                            'progress',
+                                        event.get('status', '')
 
-                                            dict(
-
-                                                source=source,
-
-                                                message=clean(
-
-                                                    event.get('purpose')
-
-                                                    or event.get('message'),
-
-                                                    400
-
-                                                )
-
-                                            )
-
-                                        ))
-
-                                    elif typ == 'STREAMING_URL':
-
-                                        view = safe_url(
-
-                                            event.get('streamingUrl')
-
-                                            or event.get('streaming_url')
-
-                                        )
-
-                                        if view:
-
-                                            await queue.put((
-
-                                                'browser',
-
-                                                dict(
-
-                                                    source=source,
-
-                                                    url=view
-
-                                                )
-
-                                            ))
-
-                                    elif typ == 'COMPLETE':
-
-                                        if str(
-
-                                            event.get('status', '')
-
-                                        ).upper() != 'COMPLETED':
-
-                                            raise RuntimeError(
-
-                                                'Agent did not complete successfully'
-
-                                            )
-
-                                        payload = next(
-
-                                            (
-
-                                                event[k]
-
-                                                for k in (
-
-                                                    'resultJson',
-
-                                                    'result_json',
-
-                                                    'result'
-
-                                                )
-
-                                                if event.get(k) is not None
-
-                                            ),
-
-                                            None
-
-                                        )
-
-                                        if payload is None:
-
-                                            raise ValueError(
-
-                                                'Agent did not return final results'
-
-                                            )
-
-                                        found, stats = normalize(
-
-                                            extract_rows(payload),
-
-                                            cat,
-
-                                            name,
-
-                                            p
-
-                                        )
-
-                                        await queue.put((
-
-                                            'result',
-
-                                            dict(
-
-                                                source=source,
-
-                                                items=found,
-
-                                                stats=stats
-
-                                            )
-
-                                        ))
-
-                                        return
-
-                                    elif typ == 'ERROR':
+                                    ).upper() != 'COMPLETED':
 
                                         raise RuntimeError(
 
-                                            'Agent reported an error'
+                                            'Agent did not complete successfully'
 
                                         )
 
-                                raise RuntimeError(
+                                    payload = next(
 
-                                    'Stream ended without a COMPLETE event'
+                                        (
 
-                                )
+                                            event[k]
+
+                                            for k in (
+
+                                                'resultJson',
+
+                                                'result_json',
+
+                                                'result'
+
+                                            )
+
+                                            if event.get(k) is not None
+
+                                        ),
+
+                                        None
+
+                                    )
+
+                                    if payload is None:
+
+                                        raise ValueError(
+
+                                            'Agent did not return final results'
+
+                                        )
+
+                                    found, stats = normalize(
+
+                                        extract_rows(payload),
+
+                                        cat,
+
+                                        name,
+
+                                        p
+
+                                    )
+
+                                    data = dict(source=source, items=found, stats=stats)
+                                    cache_source(cache_keys[job], data)
+                                    await queue.put(('result', data))
+
+                                    return
+
+                                elif typ == 'ERROR':
+
+                                    raise RuntimeError(
+
+                                        'Agent reported an error'
+
+                                    )
+
+                            raise RuntimeError(
+
+                                'Stream ended without a COMPLETE event'
+
+                            )
 
                 except httpx.HTTPStatusError as exc:
 
@@ -1384,7 +1422,8 @@ async def discover(
 
                 'start',
 
-                total=len(jobs)
+                total=len(jobs),
+                cached=len(cached_jobs)
 
             )
 
@@ -1464,7 +1503,8 @@ async def discover(
 
                 invalid=invalid,
 
-                duplicates=len(rows) - len(items)
+                duplicates=len(rows) - len(items),
+                cached=len(cached_jobs)
 
             )
 
@@ -1481,6 +1521,8 @@ async def discover(
                 return_exceptions=True
 
             )
+            if client is not None:
+                await client.aclose()
 
     return StreamingResponse(
 
