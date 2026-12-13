@@ -277,6 +277,9 @@ function App() {
 
   const [profile, setProfile] = useState(initial);
   const [health, setHealth] = useState('checking');
+  const [accessCode, setAccessCode] = useState('');
+  const [accessError, setAccessError] = useState('');
+  const accessInput = useRef(null);
   const [running, setRunning] = useState(false);
   const [items, setItems] = useState([]);
   const [logs, setLogs] = useState([]);
@@ -348,8 +351,13 @@ function App() {
 
     if (running) return;
 
-    const accessCode = window.prompt('Enter your OpportunityX access code:');
-    if (!accessCode) return;
+    const submittedCode = accessCode.trim();
+    if (!submittedCode) {
+      setAccessError('Enter your private access code from Render.');
+      accessInput.current?.focus();
+      return;
+    }
+    setAccessError('');
 
     const ac = new AbortController();
 
@@ -479,7 +487,7 @@ function App() {
 
           headers: {
             'Content-Type': 'application/json',
-            'X-Access-Code': accessCode
+            'X-Access-Code': submittedCode
           },
 
           body: JSON.stringify(payload),
@@ -489,6 +497,11 @@ function App() {
       );
 
       if (!res.ok) {
+        if (res.status === 401) {
+          setAccessError('Access code does not match Render APP_ACCESS_CODE. Check it and retry.');
+          setAccessCode('');
+          requestAnimationFrame(() => accessInput.current?.focus());
+        }
 
         let d;
 
@@ -867,6 +880,20 @@ function App() {
 
               </Field>
 
+              <Field label="Private access code">
+                <input ref={accessInput} type="password" autoComplete="current-password"
+                  placeholder="Enter Render APP_ACCESS_CODE"
+                  value={accessCode} onChange={e => {
+                    setAccessCode(e.target.value);
+                    setAccessError('');
+                  }} required aria-invalid={!!accessError}
+                  aria-describedby="access-help" disabled={running} />
+              </Field>
+              <p id="access-help" className="tiny" role={accessError ? 'alert' : undefined}
+                style={accessError ? {color:'#fca5a5'} : undefined}>
+                {accessError || 'Use your private app access code, not your TinyFish API key. It stays in this tab only.'}
+              </p>
+
               <Field label="Research depth">
 
                 <Select
@@ -888,7 +915,7 @@ function App() {
               </label>
 
               <p className="tiny">
-                Quick: 1 source per category. Deep: up to 2.
+                Quick: 1 source per category, up to 3 listings per source. Deep: up to 2 sources and 5 listings per source. For fastest live research, select one category.
                 Recent results are reused for up to 10 minutes unless you force a fresh search.
                 Live scans may consume TinyFish credits.
                 Profile fields are sent to TinyFish for research.
