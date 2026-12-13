@@ -39,7 +39,8 @@ const initial = {
   location: '',
   category: 'Internship',
   mode: 'Any',
-  depth: 'Quick'
+  depth: 'Quick',
+  refresh: false
 };
 
 function Field({ label, children }) {
@@ -381,7 +382,8 @@ function App() {
 
           setStats({
             total: d.total,
-            completed: 0
+            completed: 0,
+            cached: d.cached || 0
           });
 
           break;
@@ -418,7 +420,7 @@ function App() {
 
           addLog(
             d.source,
-            'Received final extracted results'
+            'Received source results'
           );
 
           break;
@@ -455,7 +457,7 @@ function App() {
 
           addLog(
             'Radar',
-            `${d.items.length} unique opportunities · ${d.failed} failed research sources`
+            `${d.items.length} unique opportunities · ${d.failed} failed research sources · ${d.cached || 0} cached sources`
           );
 
           break;
@@ -875,8 +877,19 @@ function App() {
 
               </Field>
 
+              <label className="tiny flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  style={{ width: 'auto' }}
+                  checked={profile.refresh}
+                  onChange={e => set('refresh', e.target.checked)}
+                />
+                Force fresh search (skip cache)
+              </label>
+
               <p className="tiny">
-                Quick: 1 agent per category. Deep: up to 2.
+                Quick: 1 source per category. Deep: up to 2.
+                Recent results are reused for up to 10 minutes unless you force a fresh search.
                 Live scans may consume TinyFish credits.
                 Profile fields are sent to TinyFish for research.
               </p>
@@ -890,7 +903,7 @@ function App() {
                 <Radar size={19} />
 
                 {running
-                  ? 'Scanning live websites…'
+                  ? 'Finding opportunities…'
                   : 'Launch career radar'}
 
               </button>
@@ -972,7 +985,7 @@ function App() {
 
                   <h2>Live agent activity</h2>
 
-                  <p>Real TinyFish research events</p>
+                  <p>TinyFish research events and recent cached results</p>
 
                 </div>
 
@@ -1084,6 +1097,12 @@ function App() {
 
                 </div>
 
+              )}
+
+              {!!stats.cached && (
+                <p className="tiny mt-3">
+                  {stats.cached} source(s) reused from recent searches. See each result's original retrieval time.
+                </p>
               )}
 
               {stats.expired !== undefined && (
@@ -1206,7 +1225,7 @@ function App() {
                   <h3>
 
                     {running
-                      ? 'Scanning live sources…'
+                      ? 'Finding opportunities…'
                       : state === 'idle'
                         ? 'Your next opportunity starts here'
                         : items.length
@@ -1227,7 +1246,7 @@ function App() {
                           ? 'Try adjusting your filters.'
                           : state === 'error'
                             ? 'Check the activity log and API configuration, then retry.'
-                            : 'Try another category, broader preferences, or Deep research.'}
+                            : 'Try another category, broader preferences, Deep research, or a fresh search.'}
 
                   </p>
 
