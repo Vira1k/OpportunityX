@@ -78,7 +78,7 @@ source_cache = OrderedDict()
 
 
 def source_cache_key(p, job):
-    profile = p.model_dump(exclude={'depth', 'refresh'})
+    profile = p.model_dump(exclude={'refresh'})
     raw = json.dumps([date.today().isoformat(), profile, job],
                      sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
@@ -801,18 +801,20 @@ def dedupe(rows):
 # ==========================================
 
 def goal(p, category):
+    limit = 3 if p.depth == 'Quick' else 5
 
     return f'''You are a read-only opportunity researcher.
 
 Today's date is {date.today().isoformat()}.
 
-Find up to 5 currently open or plausibly current
+Find up to {limit} currently open or plausibly current
 {category} opportunities relevant to this profile:
 
 {json.dumps(p.model_dump(exclude={'depth', 'refresh'}), ensure_ascii=False)}
 
 Use the starting website's search/filter/navigation
-and open individual listing details.
+and open individual listing details. Stop when {limit} relevant listings have been verified.
+Avoid unrelated pages and redundant navigation; do not prolong the run to fill the limit.
 
 Prefer exact listing and application URLs;
 follow official links if publicly accessible.
@@ -998,7 +1000,7 @@ async def discover(
 
     if not secrets.compare_digest(
 
-        x_access_code.encode('utf-8'),
+        x_access_code.strip().encode('utf-8'),
 
         access_code.encode('utf-8')
 
@@ -1008,7 +1010,7 @@ async def discover(
 
             401,
 
-            'Invalid access code.'
+            'Invalid access code. Use the private APP_ACCESS_CODE configured in Render (not the TinyFish API key).'
 
         )
 
